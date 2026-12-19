@@ -1,0 +1,256 @@
+# name: test/sql/order/order_simd_sort_keys.test
+# description: Verify fixed/variable sort keys across edge sizes, nulls, NaNs, signed zeros, outliers, and all SortKeyTypes
+# group: [order]
+
+statement ok
+SET threads=1;
+
+# 1. Exact edge sizes 0..128 via partitioned sorts (exercises every exact leaf size 1..128)
+# Plus explicit top-level ORDER BY for 0, 1..25, 32, 64, 127, 128, 129.
+query I
+WITH data AS (
+	SELECT g AS grp,
+	       ((hash(g * 1000 + i) % 2000000000)::BIGINT - 1000000000)::INTEGER AS k32,
+	       ((hash(g * 1000 + i) % 9000000000000000000)::BIGINT - 4500000000000000000) AS k64,
+	       (g * 1000 + i)::INTEGER AS payload
+	FROM range(1, 129) groups(g), range(g) rows(i)
+),
+sorted32 AS (
+	SELECT grp, k32, payload,
+	       lag(k32) OVER (PARTITION BY grp ORDER BY k32 ASC) AS prev_k32
+	FROM data
+),
+sorted64 AS (
+	SELECT grp, k64, payload,
+	       lag(k64) OVER (PARTITION BY grp ORDER BY k64 DESC) AS prev_k64
+	FROM data
+)
+SELECT (SELECT count(*) FROM sorted32 WHERE prev_k32 IS NOT NULL AND prev_k32 > k32) = 0
+   AND (SELECT count(*) FROM sorted64 WHERE prev_k64 IS NOT NULL AND prev_k64 < k64) = 0
+   AND (SELECT sum(payload) FROM sorted32) = (SELECT sum(payload) FROM data)
+   AND (SELECT sum(payload) FROM sorted64) = (SELECT sum(payload) FROM data);
+----
+true
+
+# 2. Top-level ORDER BY across edge sizes 0..129 for NO_PAYLOAD_FIXED_8, PAYLOAD_FIXED_16,
+# NO_PAYLOAD_FIXED_16, and PAYLOAD_FIXED_24 (including payload multiset conservation).
+foreach n 0 1 2 3 4 5 6 7 8 9 10 15 16 17 23 24 25 32 64 127 128 129
+
+query I
+WITH src AS (
+	SELECT ((hash(i * 17 + {n}) % 2000000000)::BIGINT - 1000000000)::INTEGER AS k32,
+	       ((hash(i * 31 + {n}) % 9000000000000000000)::BIGINT - 4500000000000000000) AS k64,
+	       (i * 131 + 7)::BIGINT AS p
+	FROM range({n}) t(i)
+),
+s_f8 AS (SELECT k32 FROM src ORDER BY k32),
+s_p16 AS (SELECT k32, p FROM src ORDER BY k32),
+s_f16 AS (SELECT k64 FROM src ORDER BY k64),
+s_p24 AS (SELECT k64, p FROM src ORDER BY k64)
+SELECT (SELECT count(*) FROM (SELECT k32, lag(k32) OVER () AS prev FROM s_f8) WHERE prev > k32) = 0
+   AND (SELECT count(*) FROM (SELECT k32, lag(k32) OVER () AS prev FROM s_p16) WHERE prev > k32) = 0
+   AND (SELECT count(*) FROM (SELECT k64, lag(k64) OVER () AS prev FROM s_f16) WHERE prev > k64) = 0
+   AND (SELECT count(*) FROM (SELECT k64, lag(k64) OVER () AS prev FROM s_p24) WHERE prev > k64) = 0
+   AND (SELECT coalesce(bit_xor(hash(k32, p)), 0) FROM s_p16) = (SELECT coalesce(bit_xor(hash(k32, p)), 0) FROM src)
+   AND (SELECT coalesce(bit_xor(hash(k64, p)), 0) FROM s_p24) = (SELECT coalesce(bit_xor(hash(k64, p)), 0) FROM src);
+----
+true
+
+endloop
+
+# 3. Exact block-boundary sizes (32768 for 8B keys, 16384 for 16B keys, 10922 for 24B keys)
+# and multi-block sizes exercising BlockCursor advance at exact block boundaries.
+foreach n 10922 10923 16384 16385 32768 32769 40000
+
+query I
+WITH src AS (
+	SELECT ((hash(i) % 2000000000)::BIGINT - 1000000000)::INTEGER AS k32,
+	       ((hash(i + 999999) % 9000000000000000000)::BIGINT - 4500000000000000000) AS k64,
+	       i::BIGINT AS p
+	FROM range({n}) t(i)
+),
+s_f8 AS (SELECT k32 FROM src ORDER BY k32),
+s_p16 AS (SELECT k32, p FROM src ORDER BY k32),
+s_p24 AS (SELECT k64, p FROM src ORDER BY k64)
+SELECT (SELECT count(*) FROM (SELECT k32, lag(k32) OVER () AS prev FROM s_f8) WHERE prev > k32) = 0
+   AND (SELECT count(*) FROM (SELECT k32, lag(k32) OVER () AS prev FROM s_p16) WHERE prev > k32) = 0
+   AND (SELECT count(*) FROM (SELECT k64, lag(k64) OVER () AS prev FROM s_p24) WHERE prev > k64) = 0
+   AND (SELECT bit_xor(hash(k32, p)) FROM s_p16) = (SELECT bit_xor(hash(k32, p)) FROM src)
+   AND (SELECT bit_xor(hash(k64, p)) FROM s_p24) = (SELECT bit_xor(hash(k64, p)) FROM src);
+----
+true
+
+endloop
+
+# 4. Constant-byte fast-skip and single-outlier fallback (value outlier & NULL outlier at
+# index 1, 37, mid-1, mid+1, N-2 so the 2-element constant probe succeeds then hits an outlier).
+statement ok
+CREATE TABLE outliers AS
+SELECT i::INTEGER AS idx,
+       CASE WHEN i = 37 THEN 2000000000::INTEGER ELSE (i % 50)::INTEGER END AS k32_outlier,
+       CASE WHEN i = 37 THEN NULL::INTEGER ELSE (i % 50)::INTEGER END AS k32_null_outlier,
+       CASE WHEN i = 4999 THEN -9000000000000000000::BIGINT ELSE (i % 200)::BIGINT END AS k64_outlier,
+       CASE WHEN i = 9998 THEN NULL::BIGINT ELSE (i % 200)::BIGINT END AS k64_null_outlier,
+       42::INTEGER AS all_eq32,
+       42::BIGINT AS all_eq64
+FROM range(10000) t(i);
+
+query I
+SELECT (SELECT count(*) FROM (SELECT k32_outlier, lag(k32_outlier) OVER () AS prev FROM (SELECT k32_outlier, idx FROM outliers ORDER BY k32_outlier)) WHERE prev > k32_outlier) = 0
+   AND (SELECT count(*) FROM (SELECT k32_null_outlier, lag(k32_null_outlier) OVER () AS prev FROM (SELECT k32_null_outlier, idx FROM outliers ORDER BY k32_null_outlier NULLS FIRST)) WHERE prev IS NOT NULL AND (k32_null_outlier IS NULL OR prev > k32_null_outlier)) = 0
+   AND (SELECT k32_null_outlier IS NULL FROM (SELECT k32_null_outlier, idx FROM outliers ORDER BY k32_null_outlier NULLS FIRST) LIMIT 1)
+   AND (SELECT k32_null_outlier IS NULL FROM (SELECT k32_null_outlier, idx FROM outliers ORDER BY k32_null_outlier NULLS LAST OFFSET 9999))
+   AND (SELECT count(*) FROM (SELECT k64_outlier, lag(k64_outlier) OVER () AS prev FROM (SELECT k64_outlier, idx FROM outliers ORDER BY k64_outlier)) WHERE prev > k64_outlier) = 0
+   AND (SELECT k64_null_outlier IS NULL FROM (SELECT k64_null_outlier, idx FROM outliers ORDER BY k64_null_outlier DESC NULLS FIRST) LIMIT 1)
+   AND (SELECT sum(idx) FROM (SELECT all_eq32, idx FROM outliers ORDER BY all_eq32)) = (SELECT sum(idx) FROM outliers)
+   AND (SELECT sum(idx) FROM (SELECT all_eq64, idx FROM outliers ORDER BY all_eq64)) = (SELECT sum(idx) FROM outliers);
+----
+true
+
+# 5. Extremes, duplicates, NULLs, NaNs, infinities, and -0.0 / +0.0 signbit preservation
+statement ok
+CREATE TABLE float_edge (id INTEGER, f FLOAT, d DOUBLE);
+
+statement ok
+INSERT INTO float_edge VALUES
+	(1, NULL, NULL),
+	(2, 'nan'::FLOAT, 'nan'::DOUBLE),
+	(3, '-nan'::FLOAT, '-nan'::DOUBLE),
+	(4, 'inf'::FLOAT, 'inf'::DOUBLE),
+	(5, '-inf'::FLOAT, '-inf'::DOUBLE),
+	(6, '-0.0'::FLOAT, '-0.0'::DOUBLE),
+	(7, '0.0'::FLOAT, '0.0'::DOUBLE),
+	(8, -1.5::FLOAT, -1.5::DOUBLE),
+	(9, 1.5::FLOAT, 1.5::DOUBLE),
+	(10, '-0.0'::FLOAT, '-0.0'::DOUBLE),
+	(11, '0.0'::FLOAT, '0.0'::DOUBLE),
+	(12, 'nan'::FLOAT, 'nan'::DOUBLE),
+	(13, NULL, NULL);
+
+query II
+SELECT count(*) FILTER (WHERE signbit(f) AND f = 0.0),
+       count(*) FILTER (WHERE NOT signbit(f) AND f = 0.0)
+FROM (SELECT id, f FROM float_edge ORDER BY f ASC NULLS FIRST);
+----
+2	2
+
+query II
+SELECT count(*) FILTER (WHERE signbit(d) AND d = 0.0),
+       count(*) FILTER (WHERE NOT signbit(d) AND d = 0.0)
+FROM (SELECT id, d FROM float_edge ORDER BY d DESC NULLS LAST);
+----
+2	2
+
+query III
+SELECT id, f, signbit(f)
+FROM float_edge
+WHERE f IS NOT NULL AND NOT isnan(f)
+ORDER BY f ASC, id ASC;
+----
+5	-inf	true
+8	-1.5	true
+6	-0.0	true
+7	0.0	false
+10	-0.0	true
+11	0.0	false
+9	1.5	false
+4	inf	false
+
+query III
+SELECT id, d, signbit(d)
+FROM float_edge
+WHERE d IS NOT NULL AND NOT isnan(d)
+ORDER BY d DESC, id ASC;
+----
+4	inf	false
+9	1.5	false
+6	-0.0	true
+7	0.0	false
+10	-0.0	true
+11	0.0	false
+8	-1.5	true
+5	-inf	true
+
+# NaNs sort after +inf in ASC and before +inf in DESC
+query I
+SELECT list(CASE WHEN f IS NULL THEN 'nil' WHEN isnan(f) THEN 'NaN' ELSE f::VARCHAR END ORDER BY f ASC NULLS LAST)
+FROM float_edge
+WHERE f IS NULL OR isnan(f) OR isinf(f);
+----
+[-inf, inf, NaN, NaN, NaN, nil, nil]
+
+query I
+SELECT list(CASE WHEN d IS NULL THEN 'nil' WHEN isnan(d) THEN 'NaN' ELSE d::VARCHAR END ORDER BY d DESC NULLS FIRST)
+FROM float_edge
+WHERE d IS NULL OR isnan(d) OR isinf(d);
+----
+[nil, nil, NaN, NaN, NaN, inf, -inf]
+
+# 6. All 9 SortKeyTypes (multi-column fixed keys + variable keys + extremes + parallel merge)
+statement ok
+SET temp_directory='{TEST_DIR}/order_simd_sort_keys';
+
+statement ok
+CREATE TABLE all_key_types AS
+SELECT CASE WHEN i % 101 = 0 THEN NULL
+            WHEN i % 97 = 0 THEN '-2147483648'::INTEGER
+            WHEN i % 89 = 0 THEN 2147483647::INTEGER
+            ELSE ((hash(i) % 2000000000)::BIGINT - 1000000000)::INTEGER END AS i1,
+       ((hash(i + 1) % 100000)::INTEGER) AS i2,
+       CASE WHEN i % 103 = 0 THEN NULL
+            WHEN i % 97 = 0 THEN '-9223372036854775808'::BIGINT
+            WHEN i % 89 = 0 THEN 9223372036854775807::BIGINT
+            ELSE ((hash(i + 2) % 9000000000000000000)::BIGINT - 4500000000000000000) END AS b1,
+       (hash(i + 3) % 1000000)::BIGINT AS b2,
+       (hash(i + 4) % 1000)::BIGINT AS b3,
+       CASE WHEN i % 107 = 0 THEN NULL
+            ELSE repeat('p', (i % 3) * 8) || printf('%06d_%04x', (hash(i + 5) % 5000)::INTEGER, (hash(i + 6) % 256)::INTEGER) END AS s,
+       i::BIGINT AS payload
+FROM range(20000) t(i);
+
+foreach threads 1 4
+
+statement ok
+SET threads={threads};
+
+foreach external false true
+
+statement ok
+SET debug_force_external={external};
+
+# NO_PAYLOAD_FIXED_8, PAYLOAD_FIXED_16, NO_PAYLOAD_FIXED_16, PAYLOAD_FIXED_24,
+# NO_PAYLOAD_FIXED_24, NO_PAYLOAD_FIXED_32, PAYLOAD_FIXED_32,
+# NO_PAYLOAD_VARIABLE_32, PAYLOAD_VARIABLE_32
+query I
+WITH
+k1 AS (SELECT i1 FROM all_key_types ORDER BY i1 ASC NULLS FIRST),
+k2 AS (SELECT i1, payload FROM all_key_types ORDER BY i1 DESC NULLS LAST),
+k3 AS (SELECT b1 FROM all_key_types ORDER BY b1 ASC NULLS LAST),
+k4 AS (SELECT b1, payload FROM all_key_types ORDER BY b1 DESC NULLS FIRST),
+k5 AS (SELECT b1, b2 FROM all_key_types ORDER BY b1 ASC NULLS FIRST, b2 DESC),
+k6 AS (SELECT b1, b2, b3 FROM all_key_types ORDER BY b1 ASC NULLS FIRST, b2 ASC, b3 DESC),
+k7 AS (SELECT b1, b2, payload FROM all_key_types ORDER BY b1 ASC NULLS LAST, b2 DESC),
+k8 AS (SELECT s FROM all_key_types ORDER BY s ASC NULLS FIRST),
+k9 AS (SELECT s, payload FROM all_key_types ORDER BY s DESC NULLS LAST)
+SELECT (SELECT count(*) FROM (SELECT i1, row_number() OVER () AS rn, lag(i1) OVER () AS p FROM k1) WHERE rn > 1 AND p IS NOT NULL AND (i1 IS NULL OR p > i1)) = 0
+   AND (SELECT count(*) FROM (SELECT i1, row_number() OVER () AS rn, lag(i1) OVER () AS p FROM k2) WHERE rn > 1 AND i1 IS NOT NULL AND (p IS NULL OR p < i1)) = 0
+   AND (SELECT count(*) FROM (SELECT b1, row_number() OVER () AS rn, lag(b1) OVER () AS p FROM k3) WHERE rn > 1 AND b1 IS NOT NULL AND (p IS NULL OR p > b1)) = 0
+   AND (SELECT count(*) FROM (SELECT b1, row_number() OVER () AS rn, lag(b1) OVER () AS p FROM k4) WHERE rn > 1 AND p IS NOT NULL AND (b1 IS NULL OR p < b1)) = 0
+   AND (SELECT count(*) FROM (SELECT b1, b2, row_number() OVER () AS rn, lag(b1) OVER () AS p1, lag(b2) OVER () AS p2 FROM k5)
+        WHERE rn > 1 AND p1 IS NOT NULL AND (b1 IS NULL OR p1 > b1 OR (p1 = b1 AND p2 < b2))) = 0
+   AND (SELECT count(*) FROM (SELECT b1, b2, b3, row_number() OVER () AS rn, lag(b1) OVER () AS p1, lag(b2) OVER () AS p2, lag(b3) OVER () AS p3 FROM k6)
+        WHERE rn > 1 AND p1 IS NOT NULL AND (b1 IS NULL OR p1 > b1 OR (p1 = b1 AND p2 > b2) OR (p1 = b1 AND p2 = b2 AND p3 < b3))) = 0
+   AND (SELECT count(*) FROM (SELECT b1, b2, row_number() OVER () AS rn, lag(b1) OVER () AS p1, lag(b2) OVER () AS p2 FROM k7)
+        WHERE rn > 1 AND b1 IS NOT NULL AND (p1 IS NULL OR p1 > b1 OR (p1 = b1 AND p2 < b2))) = 0
+   AND (SELECT count(*) FROM (SELECT s, row_number() OVER () AS rn, lag(s) OVER () AS p FROM k8) WHERE rn > 1 AND p IS NOT NULL AND (s IS NULL OR p > s)) = 0
+   AND (SELECT count(*) FROM (SELECT s, row_number() OVER () AS rn, lag(s) OVER () AS p FROM k9) WHERE rn > 1 AND s IS NOT NULL AND (p IS NULL OR p < s)) = 0
+   AND (SELECT bit_xor(hash(i1, payload)) FROM k2) = (SELECT bit_xor(hash(i1, payload)) FROM all_key_types)
+   AND (SELECT bit_xor(hash(b1, payload)) FROM k4) = (SELECT bit_xor(hash(b1, payload)) FROM all_key_types)
+   AND (SELECT bit_xor(hash(b1, b2, payload)) FROM k7) = (SELECT bit_xor(hash(b1, b2, payload)) FROM all_key_types)
+   AND (SELECT bit_xor(hash(s, payload)) FROM k9) = (SELECT bit_xor(hash(s, payload)) FROM all_key_types);
+----
+true
+
+endloop
+
+endloop

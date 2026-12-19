@@ -14,6 +14,8 @@
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
 
+#include <type_traits>
+
 namespace duckdb {
 
 //! Scratch buffer for merging sorted runs: the merge is correct without it, so the allocation must never fail a sort.
@@ -111,15 +113,25 @@ void BufferedMerge(ITERATOR first, ITERATOR middle, ITERATOR last, const COMPARE
 			auto buffer_it = buffer;
 			auto right_it = middle;
 			auto out = first;
-			while (buffer_it != buffer_end && right_it != last) {
-				if (compare(*right_it, *buffer_it)) {
-					*out = std::move(*right_it);
-					++right_it;
-				} else {
-					*out = std::move(*buffer_it);
-					++buffer_it;
+			if constexpr (std::is_pointer<ITERATOR>::value && SORT_KEY::CONSTANT_SIZE) {
+				while (buffer_it != buffer_end && right_it != last) {
+					const bool take_right = compare(*right_it, *buffer_it);
+					*out = *(take_right ? right_it : buffer_it);
+					right_it += take_right;
+					buffer_it += !take_right;
+					++out;
 				}
-				++out;
+			} else {
+				while (buffer_it != buffer_end && right_it != last) {
+					if (compare(*right_it, *buffer_it)) {
+						*out = std::move(*right_it);
+						++right_it;
+					} else {
+						*out = std::move(*buffer_it);
+						++buffer_it;
+					}
+					++out;
+				}
 			}
 			std::move(buffer_it, buffer_end, out);
 			return;
@@ -131,14 +143,26 @@ void BufferedMerge(ITERATOR first, ITERATOR middle, ITERATOR last, const COMPARE
 			auto buffer_it = buffer + right_count;
 			auto left_it = middle;
 			auto out = last;
-			while (buffer_it != buffer_begin && left_it != first) {
-				--out;
-				if (compare(*(buffer_it - 1), *(left_it - 1))) {
-					--left_it;
-					*out = std::move(*left_it);
-				} else {
-					--buffer_it;
-					*out = std::move(*buffer_it);
+			if constexpr (std::is_pointer<ITERATOR>::value && SORT_KEY::CONSTANT_SIZE) {
+				while (buffer_it != buffer_begin && left_it != first) {
+					--out;
+					const auto left_prev = left_it - 1;
+					const auto buffer_prev = buffer_it - 1;
+					const bool take_left = compare(*buffer_prev, *left_prev);
+					*out = *(take_left ? left_prev : buffer_prev);
+					left_it -= take_left;
+					buffer_it -= !take_left;
+				}
+			} else {
+				while (buffer_it != buffer_begin && left_it != first) {
+					--out;
+					if (compare(*(buffer_it - 1), *(left_it - 1))) {
+						--left_it;
+						*out = std::move(*left_it);
+					} else {
+						--buffer_it;
+						*out = std::move(*buffer_it);
+					}
 				}
 			}
 			// anything left in the buffer goes to the front of the remaining gap

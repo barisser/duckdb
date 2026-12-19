@@ -10,6 +10,7 @@
 #include "duckdb/common/sorting/sort_key.hpp"
 #include "duckdb/common/sorting/sort_key_prefix.hpp"
 #include "duckdb/common/sorting/buffered_merge.hpp"
+#include "duckdb/common/sorting/simd_sort.hpp"
 #include "duckdb/common/types/row/block_iterator.hpp"
 
 #include "vergesort.h"
@@ -231,6 +232,106 @@ struct SkaExtractKey {
 		return interrupt_state.load(std::memory_order_relaxed) == ClientInterruptState::INTERRUPTED;
 	}
 
+	template <class ITERATOR>
+	void SortTinyStable(const ITERATOR &begin, const ITERATOR &end, const idx_t count) const {
+		SortTinyBlockRangeStable<SORT_KEY>(begin, end, count);
+	}
+
+	template <class ITERATOR>
+	void SortSmall(const ITERATOR &begin, const ITERATOR &end, const idx_t count) const {
+		SortSmallBlockRange<SORT_KEY>(begin, end, count);
+	}
+
+	template <class ITERATOR>
+	bool IsContiguous(const ITERATOR &begin, const idx_t count) const {
+		return begin.IsContiguous(count);
+	}
+
+	template <class ITERATOR, class FN>
+	bool ForEachSlice(const ITERATOR &begin, const idx_t start_offset, const idx_t total_count, FN &&fn) const {
+		if (start_offset >= total_count) {
+			return true;
+		}
+		const auto &state = begin.GetState();
+		const idx_t base_index = state.GetIndex(begin.GetBlockIndex(), begin.GetTupleIndex());
+		const idx_t divisor = state.GetDivisor();
+		idx_t remaining = total_count - start_offset;
+		idx_t block_idx;
+		idx_t tuple_idx;
+		state.RandomAccess(block_idx, tuple_idx, base_index + start_offset);
+		while (remaining > 0) {
+			const idx_t take = MinValue<idx_t>(remaining, divisor - tuple_idx);
+			const auto *ptr = state.template GetBlockPointer<SORT_KEY>(block_idx) + tuple_idx;
+			if (!fn(ptr, take)) {
+				return false;
+			}
+			remaining -= take;
+			block_idx++;
+			tuple_idx = 0;
+		}
+		return true;
+	}
+
+	struct BlockCursor {
+		SORT_KEY *ptr;
+		SORT_KEY *block_end;
+		idx_t block_idx;
+		idx_t offset;
+
+		void Init(const InMemoryBlockIteratorState &state, const idx_t base_index, const idx_t offset_p) {
+			idx_t tuple_idx;
+			state.RandomAccess(block_idx, tuple_idx, base_index + offset_p);
+			auto *base = state.GetBlockPointer<SORT_KEY>(block_idx);
+			ptr = base + tuple_idx;
+			block_end = base + state.GetDivisor();
+			offset = offset_p;
+		}
+
+		inline void Advance(const InMemoryBlockIteratorState &state) {
+			if (DUCKDB_UNLIKELY(++ptr == block_end)) {
+				block_idx++;
+				if (block_idx < state.GetBlockCount()) {
+					ptr = state.GetBlockPointer<SORT_KEY>(block_idx);
+					block_end = ptr + state.GetDivisor();
+				}
+			}
+		}
+	};
+
+	template <class ITERATOR, class PARTITION_INFO>
+	void PermuteByteMultiBlock(const ITERATOR &begin, const idx_t shift_amount, PARTITION_INFO (&partitions)[256],
+	                           uint8_t (&remaining_partitions)[256], const int32_t num_partitions) const {
+		const auto &state = begin.GetState();
+		const idx_t base_index = state.GetIndex(begin.GetBlockIndex(), begin.GetTupleIndex());
+		BlockCursor cursors[256];
+		for (int32_t i = 0; i < num_partitions; i++) {
+			const uint8_t part = remaining_partitions[i];
+			cursors[part].Init(state, base_index, partitions[part].offset);
+		}
+		for (uint8_t *last_remaining = remaining_partitions + num_partitions, *end_partition = remaining_partitions + 1;
+		     last_remaining > end_partition;) {
+			last_remaining = duckdb_ska_sort::detail::custom_std_partition(
+			    remaining_partitions, last_remaining, [&](const uint8_t partition) {
+				    const idx_t begin_offset = cursors[partition].offset;
+				    const idx_t end_offset = partitions[partition].next_offset;
+				    if (begin_offset == end_offset) {
+					    return false;
+				    }
+				    BlockCursor read_cursor = cursors[partition];
+				    const idx_t count = end_offset - begin_offset;
+				    for (idx_t i = 0; i < count; i++) {
+					    const uint8_t this_partition = static_cast<uint8_t>((*this)(*read_cursor.ptr) >> shift_amount);
+					    BlockCursor &dst_cursor = cursors[this_partition];
+					    dst_cursor.offset++;
+					    std::swap(*read_cursor.ptr, *dst_cursor.ptr);
+					    dst_cursor.Advance(state);
+					    read_cursor.Advance(state);
+				    }
+				    return cursors[partition].offset != end_offset;
+			    });
+		}
+	}
+
 	bool requires_next_sort;
 	idx_t ska_sort_width;
 	const vector<idx_t> &sort_skippable_bytes;
@@ -290,6 +391,18 @@ template <class SORT_KEY, class ITERATOR, class MERGE>
 static void SortTiedBucket(ClientContext &context, const ITERATOR &begin, const ITERATOR &end,
                            SkaExtractKey<SORT_KEY> &extract_key, const MERGE &merge) {
 	if constexpr (SORT_KEY::CONSTANT_SIZE) {
+		const auto count = NumericCast<idx_t>(end - begin);
+		if (count <= 1) {
+			return;
+		}
+		if (begin.IsContiguous(count)) {
+			auto *raw = &*begin;
+			static const auto fallback = [](SORT_KEY *fb_begin, SORT_KEY *fb_end) {
+				PdqSortFixedKeys(fb_begin, fb_end);
+			};
+			duckdb_vergesort::vergesort(raw, raw + count, std::less<SORT_KEY>(), fallback, merge);
+			return;
+		}
 		duckdb_ska_sort::detail::StdSortFallback(begin, end, extract_key, merge);
 	} else {
 		context.FastInterruptCheck();

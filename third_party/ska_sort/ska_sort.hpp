@@ -1094,50 +1094,281 @@ inline void StdSortFallback(It begin, It end, ExtractKey &, const Merge & merge)
     duckdb_vergesort::vergesort(begin, end, comp, fallback, merge);
 }
 
+template<typename ExtractKey, typename It, typename = void>
+struct has_custom_tiny_sort : std::false_type {};
+
+template<typename ExtractKey, typename It>
+struct has_custom_tiny_sort<
+    ExtractKey, It,
+    void_t<decltype(std::declval<ExtractKey &>().SortTinyStable(std::declval<It>(), std::declval<It>(),
+                                                                std::declval<size_t>()))>> : std::true_type {};
+
+template<typename ExtractKey, typename It, typename = void>
+struct has_custom_small_sort : std::false_type {};
+
+template<typename ExtractKey, typename It>
+struct has_custom_small_sort<
+    ExtractKey, It,
+    void_t<decltype(std::declval<ExtractKey &>().SortSmall(std::declval<It>(), std::declval<It>(),
+                                                           std::declval<size_t>()))>> : std::true_type {};
+
+template<typename ExtractKey, typename It, typename = void>
+struct has_block_accelerator : std::false_type {};
+
+template<typename ExtractKey, typename It>
+struct has_block_accelerator<
+    ExtractKey, It,
+    void_t<decltype(std::declval<ExtractKey &>().IsContiguous(std::declval<It>(), std::declval<size_t>()))>>
+    : std::true_type {};
+
 template<size_t StdSortThreshold, typename It, typename ExtractKey>
-inline bool StdSortIfLessThanThreshold(It begin, It end, size_t num_elements, ExtractKey &)
+inline bool StdSortIfLessThanThreshold(It begin, It end, size_t num_elements, ExtractKey & extract_key)
 {
     if (num_elements <= 1)
         return true;
     if (num_elements >= StdSortThreshold)
         return false;
     // below vergesort's minimum size (128), where it would hand the whole range to pdqsort without merging anything
-    duckdb_pdqsort::pdqsort_branchless(begin, end, FullComparison<It>());
+    if constexpr (has_custom_small_sort<ExtractKey, It>::value) {
+        extract_key.SortSmall(begin, end, num_elements);
+    } else {
+        duckdb_pdqsort::pdqsort_branchless(begin, end, FullComparison<It>());
+    }
     return true;
 }
 
 template<size_t StdSortThreshold, size_t AmericanFlagSortThreshold, typename CurrentSubKey, typename SubKeyType = typename CurrentSubKey::sub_key_type>
 struct InplaceSorter;
 
-template<size_t StdSortThreshold, size_t AmericanFlagSortThreshold, typename CurrentSubKey, size_t NumBytes, size_t Offset = 0>
+template<size_t StdSortThreshold, size_t AmericanFlagSortThreshold, typename CurrentSubKey, size_t NumBytes>
 struct UnsignedInplaceSorter
 {
-    static constexpr size_t ShiftAmount = (((NumBytes - 1) - Offset) * 8);
     template<typename T>
-    inline static uint8_t current_byte(T && elem, void * sort_data)
+    inline static uint8_t current_byte(T && elem, size_t shift_amount, void * sort_data)
     {
-        return static_cast<uint8_t>(CurrentSubKey::sub_key(elem, sort_data) >> ShiftAmount);
-    }
-    template<typename It, typename ExtractKey>
-    static void sort(It begin, It end, size_t num_elements, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data)
-    {
-    	if (extract_key.Interrupted())
-    		return;
-    	else if (extract_key.ByteIsSkippable(Offset))
-    		UnsignedInplaceSorter<StdSortThreshold, AmericanFlagSortThreshold, CurrentSubKey, NumBytes, Offset + 1>::sort(begin, end, num_elements, extract_key, next_sort, sort_data);
-        else if (num_elements < AmericanFlagSortThreshold)
-            american_flag_sort(begin, end, extract_key, next_sort, sort_data);
-        else
-            ska_byte_sort(begin, end, extract_key, next_sort, sort_data);
+        return static_cast<uint8_t>(CurrentSubKey::sub_key(elem, sort_data) >> shift_amount);
     }
 
     template<typename It, typename ExtractKey>
-    static void american_flag_sort(It begin, It end, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data)
+    static void sort(It begin, It end, size_t num_elements, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data)
+    {
+        uint64_t varying_bits = 0;
+        for (size_t byte_idx = 0; byte_idx < NumBytes; ++byte_idx)
+        {
+            if (!extract_key.ByteIsSkippable(byte_idx))
+            {
+                varying_bits |= uint64_t(0xFF) << (((NumBytes - 1) - byte_idx) * 8);
+            }
+        }
+        sort(begin, end, num_elements, 0, extract_key, next_sort, sort_data, varying_bits);
+    }
+
+    template<typename It, typename ExtractKey>
+    static void sort(It begin, It end, size_t num_elements, size_t offset, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data, uint64_t varying_bits)
+    {
+        while (true)
+        {
+            if (extract_key.Interrupted())
+                return;
+            if (offset >= NumBytes || offset >= extract_key.ska_sort_width)
+            {
+                if (next_sort)
+                    next_sort(begin, end, num_elements, extract_key, sort_data);
+                return;
+            }
+            const size_t shift_amount = ((NumBytes - 1) - offset) * 8;
+            if (((varying_bits >> shift_amount) & 0xFFu) == 0)
+            {
+                ++offset;
+                continue;
+            }
+            if (num_elements < AmericanFlagSortThreshold)
+            {
+                if (american_flag_sort(begin, end, num_elements, offset, shift_amount, extract_key, next_sort, sort_data, varying_bits))
+                {
+                    ++offset;
+                    continue;
+                }
+            }
+            else
+            {
+                if (ska_byte_sort(begin, end, num_elements, offset, shift_amount, extract_key, next_sort, sort_data, varying_bits))
+                {
+                    ++offset;
+                    continue;
+                }
+            }
+            return;
+        }
+    }
+
+    template<typename It, typename ExtractKey>
+    static bool build_histogram_or_skip_constant(It begin, It end, size_t num_elements, size_t shift_amount, ExtractKey & extract_key, void * sort_data, PartitionInfo (&partitions)[256], uint64_t & diff_out)
+    {
+        const uint64_t first_key = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(*begin), sort_data));
+        const uint8_t first_byte = static_cast<uint8_t>(first_key >> shift_amount);
+        uint64_t diff = 0;
+
+        const bool maybe_const =
+            (current_byte(extract_key(*(begin + (num_elements / 2))), shift_amount, sort_data) == first_byte) &&
+            (current_byte(extract_key(*(end - 1)), shift_amount, sort_data) == first_byte);
+
+        if constexpr (has_block_accelerator<ExtractKey, It>::value)
+        {
+            if (maybe_const)
+            {
+                size_t scanned = 0;
+                const bool all_same = extract_key.ForEachSlice(begin, 0, num_elements, [&](const auto *ptr, size_t take) {
+                    uint64_t local_diff = diff;
+                    for (size_t i = 0; i < take; ++i)
+                    {
+                        const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(ptr[i]), sort_data));
+                        const uint64_t x = first_key ^ k;
+                        if (((x >> shift_amount) & 0xFFu) != 0)
+                        {
+                            diff = local_diff;
+                            scanned += i;
+                            return false;
+                        }
+                        local_diff |= x;
+                    }
+                    diff = local_diff;
+                    scanned += take;
+                    return true;
+                });
+                if (all_same)
+                {
+                    diff_out = diff;
+                    return true;
+                }
+                partitions[first_byte].count = scanned;
+                extract_key.ForEachSlice(begin, scanned, num_elements, [&](const auto *ptr, size_t take) {
+                    uint64_t local_diff = diff;
+                    for (size_t i = 0; i < take; ++i)
+                    {
+                        const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(ptr[i]), sort_data));
+                        local_diff |= first_key ^ k;
+                        ++partitions[static_cast<uint8_t>(k >> shift_amount)].count;
+                    }
+                    diff = local_diff;
+                    return true;
+                });
+            }
+            else
+            {
+                extract_key.ForEachSlice(begin, 0, num_elements, [&](const auto *ptr, size_t take) {
+                    uint64_t local_diff = diff;
+                    for (size_t i = 0; i < take; ++i)
+                    {
+                        const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(ptr[i]), sort_data));
+                        local_diff |= first_key ^ k;
+                        ++partitions[static_cast<uint8_t>(k >> shift_amount)].count;
+                    }
+                    diff = local_diff;
+                    return true;
+                });
+            }
+        }
+        else
+        {
+            if (maybe_const)
+            {
+                It it = begin;
+                for (; it != end; ++it)
+                {
+                    const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(*it), sort_data));
+                    const uint64_t x = first_key ^ k;
+                    if (((x >> shift_amount) & 0xFFu) != 0)
+                        break;
+                    diff |= x;
+                }
+                if (it == end)
+                {
+                    diff_out = diff;
+                    return true;
+                }
+                partitions[first_byte].count = static_cast<size_t>(it - begin);
+                for (; it != end; ++it)
+                {
+                    const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(*it), sort_data));
+                    diff |= first_key ^ k;
+                    ++partitions[static_cast<uint8_t>(k >> shift_amount)].count;
+                }
+            }
+            else
+            {
+                for (It it = begin; it != end; ++it)
+                {
+                    const uint64_t k = static_cast<uint64_t>(CurrentSubKey::sub_key(extract_key(*it), sort_data));
+                    diff |= first_key ^ k;
+                    ++partitions[static_cast<uint8_t>(k >> shift_amount)].count;
+                }
+            }
+        }
+
+        diff_out = diff;
+        return false;
+    }
+
+    static inline uint64_t remaining_byte_mask(size_t offset, size_t shift_amount, size_t ska_sort_width)
+    {
+        const size_t clamped_width = ska_sort_width < NumBytes ? ska_sort_width : NumBytes;
+        if (clamped_width <= offset + 1)
+            return 0;
+        const uint64_t below_offset = (uint64_t(1) << shift_amount) - 1;
+        const uint64_t within_width = (~uint64_t(0)) << ((NumBytes - clamped_width) * 8);
+        return below_offset & within_width;
+    }
+
+    template<typename RawPtr, typename ExtractKey>
+    static void american_flag_permute_raw(RawPtr raw, size_t num_elements, size_t shift_amount, PartitionInfo (&partitions)[256], uint8_t (&remaining_partitions)[256], int num_partitions, ExtractKey & extract_key, void * sort_data)
+    {
+        uint8_t * current_block_ptr = remaining_partitions;
+        PartitionInfo * current_block = partitions + *current_block_ptr;
+        uint8_t * last_block = remaining_partitions + num_partitions - 1;
+        RawPtr it = raw;
+        RawPtr block_end = raw + current_block->next_offset;
+        RawPtr last_element = raw + num_elements - 1;
+        for (;;)
+        {
+            PartitionInfo * block = partitions + current_byte(extract_key(*it), shift_amount, sort_data);
+            if (block == current_block)
+            {
+                ++it;
+                if (it == last_element)
+                    break;
+                else if (it == block_end)
+                {
+                    for (;;)
+                    {
+                        ++current_block_ptr;
+                        if (current_block_ptr == last_block)
+                            return;
+                        current_block = partitions + *current_block_ptr;
+                        if (current_block->offset != current_block->next_offset)
+                            break;
+                    }
+                    it = raw + current_block->offset;
+                    block_end = raw + current_block->next_offset;
+                }
+            }
+            else
+            {
+                size_t offset = block->offset++;
+                std::swap(*it, raw[offset]);
+            }
+        }
+    }
+
+    template<typename It, typename ExtractKey>
+    static bool american_flag_sort(It begin, It end, size_t num_elements, size_t offset, size_t shift_amount, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data, uint64_t & varying_bits)
     {
         PartitionInfo partitions[256];
-        for (It it = begin; it != end; ++it)
+        uint64_t diff = 0;
+        if (build_histogram_or_skip_constant(begin, end, num_elements, shift_amount, extract_key, sort_data, partitions, diff))
         {
-            ++partitions[current_byte(extract_key(*it), sort_data)].count;
+            varying_bits &= diff;
+            return true;
         }
         size_t total = 0;
         uint8_t remaining_partitions[256];
@@ -1155,6 +1386,14 @@ struct UnsignedInplaceSorter
         }
         if (num_partitions > 1)
         {
+            if constexpr (has_block_accelerator<ExtractKey, It>::value)
+            {
+                if (extract_key.IsContiguous(begin, num_elements))
+                {
+                    american_flag_permute_raw(&*begin, num_elements, shift_amount, partitions, remaining_partitions, num_partitions, extract_key, sort_data);
+                    goto recurse;
+                }
+            }
             uint8_t * current_block_ptr = remaining_partitions;
             PartitionInfo * current_block = partitions + *current_block_ptr;
             uint8_t * last_block = remaining_partitions + num_partitions - 1;
@@ -1163,7 +1402,7 @@ struct UnsignedInplaceSorter
             It last_element = end - 1;
             for (;;)
             {
-                PartitionInfo * block = partitions + current_byte(extract_key(*it), sort_data);
+                PartitionInfo * block = partitions + current_byte(extract_key(*it), shift_amount, sort_data);
                 if (block == current_block)
                 {
                     ++it;
@@ -1187,13 +1426,14 @@ struct UnsignedInplaceSorter
                 }
                 else
                 {
-                    size_t offset = block->offset++;
-                    std::iter_swap(it, begin + offset);
+                    size_t dst_offset = block->offset++;
+                    std::iter_swap(it, begin + dst_offset);
                 }
             }
         }
         recurse:
-        if (Offset + 1 != extract_key.ska_sort_width || next_sort)
+        const uint64_t next_varying = varying_bits & diff;
+        if ((next_varying & remaining_byte_mask(offset, shift_amount, extract_key.ska_sort_width)) != 0 || next_sort)
         {
             size_t start_offset = 0;
             It partition_begin = begin;
@@ -1201,24 +1441,27 @@ struct UnsignedInplaceSorter
             {
                 size_t end_offset = partitions[*it].next_offset;
                 It partition_end = begin + end_offset;
-                size_t num_elements = end_offset - start_offset;
-                if (!StdSortIfLessThanThreshold<StdSortThreshold>(partition_begin, partition_end, num_elements, extract_key))
+                size_t part_elements = end_offset - start_offset;
+                if (!StdSortIfLessThanThreshold<StdSortThreshold>(partition_begin, partition_end, part_elements, extract_key))
                 {
-                    UnsignedInplaceSorter<StdSortThreshold, AmericanFlagSortThreshold, CurrentSubKey, NumBytes, Offset + 1>::sort(partition_begin, partition_end, num_elements, extract_key, next_sort, sort_data);
+                    sort(partition_begin, partition_end, part_elements, offset + 1, extract_key, next_sort, sort_data, next_varying);
                 }
                 start_offset = end_offset;
                 partition_begin = partition_end;
             }
         }
+        return false;
     }
 
     template<typename It, typename ExtractKey>
-    static void ska_byte_sort(It begin, It end, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data)
+    static bool ska_byte_sort(It begin, It end, size_t num_elements, size_t offset, size_t shift_amount, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * sort_data, uint64_t & varying_bits)
     {
         PartitionInfo partitions[256];
-        for (It it = begin; it != end; ++it)
+        uint64_t diff = 0;
+        if (build_histogram_or_skip_constant(begin, end, num_elements, shift_amount, extract_key, sort_data, partitions, diff))
         {
-            ++partitions[current_byte(extract_key(*it), sort_data)].count;
+            varying_bits &= diff;
+            return true;
         }
         uint8_t remaining_partitions[256];
         size_t total = 0;
@@ -1235,26 +1478,63 @@ struct UnsignedInplaceSorter
             }
             partitions[i].next_offset = total;
         }
-        for (uint8_t * last_remaining = remaining_partitions + num_partitions, * end_partition = remaining_partitions + 1; last_remaining > end_partition;)
+        if (num_partitions > 1)
         {
-            last_remaining = custom_std_partition(remaining_partitions, last_remaining, [&](uint8_t partition)
+            if constexpr (has_block_accelerator<ExtractKey, It>::value)
             {
-                size_t & begin_offset = partitions[partition].offset;
-                size_t & end_offset = partitions[partition].next_offset;
-                if (begin_offset == end_offset)
-                    return false;
-
-                auto partitions_copy = partitions;
-                unroll_loop_four_times(begin + begin_offset, end_offset - begin_offset, [&partitions_copy, begin, &extract_key, sort_data](It it)
+                if (extract_key.IsContiguous(begin, num_elements))
                 {
-                    uint8_t this_partition = current_byte(extract_key(*it), sort_data);
-                    size_t offset = partitions_copy[this_partition].offset++;
-                    std::iter_swap(it, begin + offset);
-                });
-                return begin_offset != end_offset;
-            });
+                    auto * raw = &*begin;
+                    for (uint8_t * last_remaining = remaining_partitions + num_partitions, * end_partition = remaining_partitions + 1; last_remaining > end_partition;)
+                    {
+                        last_remaining = custom_std_partition(remaining_partitions, last_remaining, [&](uint8_t partition)
+                        {
+                            size_t & begin_offset = partitions[partition].offset;
+                            size_t & end_offset = partitions[partition].next_offset;
+                            if (begin_offset == end_offset)
+                                return false;
+
+                            PartitionInfo * partitions_copy = partitions;
+                            unroll_loop_four_times(raw + begin_offset, end_offset - begin_offset, [partitions_copy, raw, shift_amount, &extract_key, sort_data](auto * it)
+                            {
+                                uint8_t this_partition = current_byte(extract_key(*it), shift_amount, sort_data);
+                                size_t dst_offset = partitions_copy[this_partition].offset++;
+                                std::swap(*it, raw[dst_offset]);
+                            });
+                            return begin_offset != end_offset;
+                        });
+                    }
+                }
+                else
+                {
+                    extract_key.PermuteByteMultiBlock(begin, shift_amount, partitions, remaining_partitions, num_partitions);
+                }
+            }
+            else
+            {
+                for (uint8_t * last_remaining = remaining_partitions + num_partitions, * end_partition = remaining_partitions + 1; last_remaining > end_partition;)
+                {
+                    last_remaining = custom_std_partition(remaining_partitions, last_remaining, [&](uint8_t partition)
+                    {
+                        size_t & begin_offset = partitions[partition].offset;
+                        size_t & end_offset = partitions[partition].next_offset;
+                        if (begin_offset == end_offset)
+                            return false;
+
+                        PartitionInfo * partitions_copy = partitions;
+                        unroll_loop_four_times(begin + begin_offset, end_offset - begin_offset, [partitions_copy, begin, shift_amount, &extract_key, sort_data](It it)
+                        {
+                            uint8_t this_partition = current_byte(extract_key(*it), shift_amount, sort_data);
+                            size_t dst_offset = partitions_copy[this_partition].offset++;
+                            std::iter_swap(it, begin + dst_offset);
+                        });
+                        return begin_offset != end_offset;
+                    });
+                }
+            }
         }
-        if (Offset + 1 != extract_key.ska_sort_width || next_sort)
+        const uint64_t next_varying = varying_bits & diff;
+        if ((next_varying & remaining_byte_mask(offset, shift_amount, extract_key.ska_sort_width)) != 0 || next_sort)
         {
             for (uint8_t * it = remaining_partitions + num_partitions; it != remaining_partitions; --it)
             {
@@ -1263,23 +1543,14 @@ struct UnsignedInplaceSorter
                 size_t end_offset = partitions[partition].next_offset;
                 It partition_begin = begin + start_offset;
                 It partition_end = begin + end_offset;
-                size_t num_elements = end_offset - start_offset;
-                if (!StdSortIfLessThanThreshold<StdSortThreshold>(partition_begin, partition_end, num_elements, extract_key))
+                size_t part_elements = end_offset - start_offset;
+                if (!StdSortIfLessThanThreshold<StdSortThreshold>(partition_begin, partition_end, part_elements, extract_key))
                 {
-                    UnsignedInplaceSorter<StdSortThreshold, AmericanFlagSortThreshold, CurrentSubKey, NumBytes, Offset + 1>::sort(partition_begin, partition_end, num_elements, extract_key, next_sort, sort_data);
+                    sort(partition_begin, partition_end, part_elements, offset + 1, extract_key, next_sort, sort_data, next_varying);
                 }
             }
         }
-    }
-};
-
-template<size_t StdSortThreshold, size_t AmericanFlagSortThreshold, typename CurrentSubKey, size_t NumBytes>
-struct UnsignedInplaceSorter<StdSortThreshold, AmericanFlagSortThreshold, CurrentSubKey, NumBytes, NumBytes>
-{
-    template<typename It, typename ExtractKey>
-    inline static void sort(It begin, It end, size_t num_elements, ExtractKey & extract_key, void (*next_sort)(It, It, size_t, ExtractKey &, void *), void * next_sort_data)
-    {
-        next_sort(begin, end, num_elements, extract_key, next_sort_data);
+        return false;
     }
 };
 
@@ -1439,6 +1710,17 @@ struct SortStarter
     template<typename It, typename ExtractKey, typename Merge, typename SortNext>
     static void sort(It begin, It end, size_t num_elements, ExtractKey & extract_key, const Merge & merge, const SortNext & sort_next)
     {
+        if (num_elements < duckdb_pdqsort::pdqsort_detail::insertion_sort_threshold)
+        {
+            if (num_elements <= 1)
+                return;
+            if constexpr (has_custom_tiny_sort<ExtractKey, It>::value) {
+                extract_key.SortTinyStable(begin, end, num_elements);
+            } else {
+                duckdb_pdqsort::pdqsort_branchless(begin, end, FullComparison<It>());
+            }
+            return;
+        }
         if (StdSortIfLessThanThreshold<StdSortThreshold>(begin, end, num_elements, extract_key))
             return;
 

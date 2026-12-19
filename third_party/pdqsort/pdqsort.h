@@ -413,8 +413,18 @@ namespace pdqsort_detail {
     }
 
 
-    template<class Iter, class Compare, bool Branchless>
-    inline void pdqsort_loop(Iter begin, Iter end, Compare comp, int bad_allowed, bool leftmost = true) {
+    // DuckDB: optional SmallSort hook for small-partition base case.
+    struct default_small_sort {
+        template<class Iter, class Compare>
+        inline void operator()(Iter begin, Iter end, Compare comp, bool leftmost) const {
+            if (leftmost) insertion_sort(begin, end, comp);
+            else unguarded_insertion_sort(begin, end, comp);
+        }
+    };
+
+    template<class Iter, class Compare, bool Branchless, class SmallSort = default_small_sort>
+    inline void pdqsort_loop(Iter begin, Iter end, Compare comp, int bad_allowed, bool leftmost = true,
+                             SmallSort small_sort = SmallSort()) {
         typedef typename std::iterator_traits<Iter>::difference_type diff_t;
 
         // Use a while loop for tail recursion elimination.
@@ -423,8 +433,7 @@ namespace pdqsort_detail {
 
             // Insertion sort is faster for small arrays.
             if (size < insertion_sort_threshold) {
-                if (leftmost) insertion_sort(begin, end, comp);
-                else unguarded_insertion_sort(begin, end, comp);
+                small_sort(begin, end, comp, leftmost);
                 return;
             }
 
@@ -501,7 +510,8 @@ namespace pdqsort_detail {
                 
             // Sort the left partition first using recursion and do tail recursion elimination for
             // the right-hand partition.
-            pdqsort_loop<Iter, Compare, Branchless>(begin, pivot_pos, comp, bad_allowed, leftmost);
+            pdqsort_loop<Iter, Compare, Branchless, SmallSort>(begin, pivot_pos, comp, bad_allowed, leftmost,
+                                                               small_sort);
             begin = pivot_pos + 1;
             leftmost = false;
         }
@@ -535,6 +545,13 @@ inline void pdqsort_branchless(Iter begin, Iter end, Compare comp) {
     if (begin == end) return;
     pdqsort_detail::pdqsort_loop<Iter, Compare, true>(
         begin, end, comp, pdqsort_detail::log2(end - begin));
+}
+
+template<class Iter, class Compare, class SmallSort>
+inline void pdqsort_branchless_small_sort(Iter begin, Iter end, Compare comp, SmallSort small_sort) {
+    if (begin == end) return;
+    pdqsort_detail::pdqsort_loop<Iter, Compare, true, SmallSort>(
+        begin, end, comp, pdqsort_detail::log2(end - begin), true, small_sort);
 }
 
 template<class Iter>

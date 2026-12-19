@@ -10,6 +10,7 @@
 #include "duckdb/common/sorting/sort_key.hpp"
 #include "duckdb/common/sorting/sort_key_prefix.hpp"
 #include "duckdb/common/sorting/buffered_merge.hpp"
+#include "duckdb/common/sorting/simd_sort.hpp"
 #include "duckdb/common/types/row/block_iterator.hpp"
 #include "duckdb/common/types/row/tuple_data_collection.hpp"
 #include "duckdb/parallel/parallel_destroy_task.hpp"
@@ -774,7 +775,11 @@ void SortedRunMergerLocalState::TemplatedMergePartition(SortedRunMergerGlobalSta
 
 	// Seems counter-intuitive to re-sort instead of merging, but modern sorting algorithms detect and merge
 	static const auto fallback = [](SORT_KEY *begin, SORT_KEY *end) {
-		duckdb_pdqsort::pdqsort_branchless(begin, end);
+		if (static_cast<idx_t>(end - begin) < duckdb_pdqsort::pdqsort_detail::insertion_sort_threshold) {
+			duckdb_pdqsort::pdqsort_branchless(begin, end);
+		} else {
+			PdqSortFixedKeys(begin, end);
+		}
 	};
 	// the run merges need a scratch buffer of up to half the keys - take it from the buffer allocator so that it is
 	// counted against the memory limit instead of coming from operator new inside std::inplace_merge

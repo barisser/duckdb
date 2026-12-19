@@ -101,6 +101,16 @@ public:
 		tuple_idx = fast_mod.Mod(index, block_idx);
 	}
 
+	idx_t GetBlockCount() const {
+		return block_ptrs.size();
+	}
+
+	template <class T>
+	T *GetBlockPointer(const idx_t &block_idx) const {
+		D_ASSERT(block_idx < block_ptrs.size());
+		return reinterpret_cast<T *const>(block_ptrs[block_idx]);
+	}
+
 	template <class T>
 	T &GetValueAtIndex(const idx_t &block_idx, const idx_t &tuple_idx) const {
 		D_ASSERT(GetIndex(block_idx, tuple_idx) < tuple_count);
@@ -289,6 +299,24 @@ public:
 	}
 
 public:
+	//! State and block-contiguity accessors
+	STATE &GetState() const {
+		return *state;
+	}
+	const idx_t &GetBlockIndex() const {
+		return block_or_chunk_idx;
+	}
+	const idx_t &GetTupleIndex() const {
+		return tuple_idx;
+	}
+	bool IsContiguous(const idx_t count) const {
+		if constexpr (std::is_same<typename std::remove_cv<STATE>::type, InMemoryBlockIteratorState>::value) {
+			return count == 0 || count <= state->GetDivisor() - tuple_idx;
+		} else {
+			return false;
+		}
+	}
+
 	//! (De-)referencing
 	reference operator*() const {
 		return state->template GetValueAtIndex<T>(block_or_chunk_idx, tuple_idx);
